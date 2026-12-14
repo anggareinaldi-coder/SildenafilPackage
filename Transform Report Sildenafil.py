@@ -2,13 +2,12 @@ import os
 import re
 import sys
 import shutil
-import io
+import base64
 from openpyxl import load_workbook
 import pandas as pd
 from datetime import datetime
 import json
 import subprocess
-from PIL import Image
 
 # Mengatur BASE_DIR agar kompatibel saat dijalankan sebagai script .py maupun file .exe (PyInstaller)
 if getattr(sys, 'frozen', False):
@@ -24,19 +23,29 @@ FILE_MAPPING = os.path.join(BASE_DIR, "mapping_surveyor.xlsx")
 FILE_LOG = os.path.join(BASE_DIR, "log_proses_survey.xlsx")
 FILE_HTML_PETA = os.path.join(BASE_DIR, "index.html")
 
-# Batas sisi terpanjang foto (px) saat dikompresi (0 = tanpa resize, hanya JPEG quality=75)
-MAX_IMAGE_SIDE = 1280
-JPEG_QUALITY = 75
-
 for direktori in [DIR_SOURCE, DIR_IMAGE, DIR_OUTPUT]:
     if not os.path.exists(direktori):
         os.makedirs(direktori)
 
-# Pakai path relatif agar HTML tidak membengkak (menghindari artifact Pages > 1 GB)
-logo_50_rel = "Logo Image/Sildenafil 50 mg - Front View.png"
-logo_100_rel = "Logo Image/Sildenafil 100 mg - Front View.png"
-logo_50_exists = os.path.exists(os.path.join(BASE_DIR, logo_50_rel))
-logo_100_exists = os.path.exists(os.path.join(BASE_DIR, logo_100_rel))
+# Load Logo Images as Base64 (if available)
+logo_50_base64 = ""
+logo_100_base64 = ""
+logo_50_path = os.path.join(DIR_LOGO, "Sildenafil 50 mg - Front View.png")
+logo_100_path = os.path.join(DIR_LOGO, "Sildenafil 100 mg - Front View.png")
+
+if os.path.exists(logo_50_path):
+    try:
+        with open(logo_50_path, "rb") as f_logo:
+            logo_50_base64 = base64.b64encode(f_logo.read()).decode("utf-8")
+    except Exception as e:
+        print(f"[WARNING] Gagal membaca logo 50 mg: {e}")
+
+if os.path.exists(logo_100_path):
+    try:
+        with open(logo_100_path, "rb") as f_logo:
+            logo_100_base64 = base64.b64encode(f_logo.read()).decode("utf-8")
+    except Exception as e:
+        print(f"[WARNING] Gagal membaca logo 100 mg: {e}")
 
 if not os.path.exists(FILE_MAPPING):
     df_template = pd.DataFrame(columns=["Surveyor ID", "Sales Name", "Position", "Region", "ASM", "STATUS"])
@@ -218,35 +227,17 @@ for nama_file_excel in files_in_source:
 
             img_obj = gambar_per_baris[row]
             try:
-                pil_img = None
                 if hasattr(img_obj, 'image'):
-                    raw_bytes = img_obj._data() if callable(getattr(img_obj, '_data', None)) else None
-                    if raw_bytes:
-                        pil_img = Image.open(io.BytesIO(raw_bytes))
+                    img_obj.image.save(path_simpan_foto)
                 elif hasattr(img_obj, 'ref') and hasattr(img_obj.ref, 'read'):
                     img_obj.ref.seek(0)
-                    pil_img = Image.open(io.BytesIO(img_obj.ref.read()))
+                    with open(path_simpan_foto, 'wb') as f:
+                        f.write(img_obj.ref.read())
                 elif hasattr(img_obj, 'fp') and hasattr(img_obj.fp, 'read'):
                     img_obj.fp.seek(0)
-                    pil_img = Image.open(io.BytesIO(img_obj.fp.read()))
-
-                if pil_img is None:
-                    raise ValueError("Format objek gambar tidak dikenali")
-
-                if pil_img.mode in ("RGBA", "LA", "P"):
-                    bg = Image.new("RGB", pil_img.size, (255, 255, 255))
-                    if pil_img.mode == "P":
-                        pil_img = pil_img.convert("RGBA")
-                    bg.paste(pil_img, mask=pil_img.split()[-1] if "A" in pil_img.mode else None)
-                    pil_img = bg
-                elif pil_img.mode != "RGB":
-                    pil_img = pil_img.convert("RGB")
-
-                if MAX_IMAGE_SIDE and max(pil_img.size) > MAX_IMAGE_SIDE:
-                    pil_img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
-
-                pil_img.save(path_simpan_foto, format="JPEG", quality=JPEG_QUALITY, optimize=True)
-
+                    with open(path_simpan_foto, 'wb') as f:
+                        f.write(img_obj.fp.read())
+                
                 total_foto_diekstrak += 1
                 path_simpan_relatif_list.append(path_simpan_relatif)
                 status_foto_log = "SUKSES"
@@ -1029,6 +1020,7 @@ if semua_data_gabungan:
         const surveyData = rawPayload.surveyData || [];
         const masterSurveyor = rawPayload.masterSurveyor || [];
 
+        // Pra-indeks surveyData per surveyor_id agar render tabel tidak melakukan filter berulang
         const surveyBySurveyorId = {};
         surveyData.forEach(item => {
             const sid = item.surveyor_id;
@@ -1072,6 +1064,7 @@ if semua_data_gabungan:
                 .replace(/>/g, '&gt;');
         }
 
+        // Nama surveyor tetap normal; hanya bagian (Active) / (Inactive) yang jadi label badge
         function renderSurveyorLabelHtml(name, role, status) {
             const safeName = escapeAttr(name || 'Unknown');
             const tooltipText = escapeAttr(formatSurveyorTooltip(role, status));
@@ -1079,6 +1072,7 @@ if semua_data_gabungan:
             return `<b>${safeName}</b><span class="${badgeClass}" title="${tooltipText}">(${status})</span>`;
         }
 
+        // --- Multi-Language Dictionary ---
         const translations = {
             id: {
                 mainTitle: "🗺️ Sildenafil Package Dashboard",
@@ -1169,7 +1163,7 @@ if semua_data_gabungan:
         };
 
         let currentLang = 'id';
-        let currentSummaryMode = 'region';
+        let currentSummaryMode = 'region'; // 'region' or 'asm'
 
         function syncHeaderOffset() {
             const hdr = document.querySelector('header');
@@ -1249,6 +1243,7 @@ if semua_data_gabungan:
         let mapRenderToken = 0;
 
         function switchView(viewName) {
+            // Batalkan proses chunked peta yang sedang berjalan agar pindah tab instan
             mapRenderToken++;
             hideMapLoadingOverlay();
 
@@ -1278,6 +1273,7 @@ if semua_data_gabungan:
             syncHeaderOffset();
         }
 
+        // --- CASCADING TABLE FILTERS ---
         function getTableFilteredMasters(reg, asm, pos, srv) {
             return masterSurveyor.filter(m => {
                 if (reg && reg !== 'ALL' && m.region !== reg) return false;
@@ -1692,6 +1688,7 @@ if semua_data_gabungan:
             document.getElementById('sumActualCust').innerHTML = `${fmtNum(actualCustCount)} <small id="sumCustPct" style="font-size:12px; font-weight:normal; color:#1e40af;">(${pctCustOverall}% vs Target)</small>`;
         }
 
+        // --- MAP VIEW ---
         function initMapFilters() {
             const regSelect = document.getElementById('mapRegionFilter');
             const regions = [...new Set(surveyData.map(item => item.region))].sort();
@@ -1763,6 +1760,7 @@ if semua_data_gabungan:
         }
 
         function initMap() {
+            // preferCanvas: true menggambar semua marker di satu layer canvas agar tetap 100% muncul tanpa berat DOM
             map = L.map('map', { center: [-2.5489, 118.0149], zoom: 5, tap: true, preferCanvas: true });
             const osmStandard = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' });
             osmStandard.addTo(map);
@@ -1866,6 +1864,7 @@ if semua_data_gabungan:
             
             document.getElementById('mapTotalStat').innerText = filteredData.length;
 
+            // Seluruh titik koordinat valid tetap ditampilkan 100%
             const validPoints = filteredData.filter(item => item.lat !== null && item.lon !== null);
             const totalPoints = validPoints.length;
 
@@ -1941,6 +1940,7 @@ if semua_data_gabungan:
                 fillOpacity: 0.9
             });
 
+            // Isi popup dirakit saat marker diklik agar render awal seluruh titik tetap ringan
             marker.on('click', function() {
                 if (!marker.getPopup()) {
                     const st = resolveStatus(item.status, item.surveyor_id, item.surveyor);
@@ -2048,8 +2048,9 @@ if semua_data_gabungan:
 </html>
 """
 
-        logo_50_tag = f'<img src="{logo_50_rel}" alt="Sildenafil 50 mg" />' if logo_50_exists else ''
-        logo_100_tag = f'<img src="{logo_100_rel}" alt="Sildenafil 100 mg" />' if logo_100_exists else ''
+        # Inject Logos & Payload into HTML Template
+        logo_50_tag = f'<img src="data:image/png;base64,{logo_50_base64}" alt="Sildenafil 50 mg" />' if logo_50_base64 else ''
+        logo_100_tag = f'<img src="data:image/png;base64,{logo_100_base64}" alt="Sildenafil 100 mg" />' if logo_100_base64 else ''
 
         final_html = html_template.replace("__LOGO_50_TAG__", logo_50_tag)
         final_html = final_html.replace("__LOGO_100_TAG__", logo_100_tag)
@@ -2071,7 +2072,7 @@ if semua_data_gabungan:
         print(f"10. File Log Detail disimpan di               : '{FILE_LOG}'")
         print(f"11. File Peta HTML (Visualisasi Titik)        : '{FILE_HTML_PETA}'")
         
-        # --- AUTO-PUSH KE GITHUB ---
+        # --- AUTO-PUSH KE GITHUB (AMAN JIKA GIT TIDAK ADA ATAU ADA LOCK) ---
         print("\n-> Sedang melakukan Auto-Sync & Push ke GitHub...")
         if shutil.which("git") is None:
             print("[INFO] Program Git tidak terdeteksi di perangkat ini.")
@@ -2085,35 +2086,26 @@ if semua_data_gabungan:
                 if os.path.exists(gitignore_path):
                     with open(gitignore_path, "r", encoding="utf-8") as gf:
                         ignore_content = gf.read()
-                extra_ignores = [
-                    "source/",
-                    "log_proses_survey.xlsx",
-                    "*.exe",
-                    "*.spec",
-                    "build/",
-                    "dist/",
-                    "__pycache__/"
-                ]
-                lines_to_add = [item for item in extra_ignores if item not in ignore_content]
-                if lines_to_add:
+                if "source/" not in ignore_content:
                     with open(gitignore_path, "a", encoding="utf-8") as gf:
-                        gf.write("\n" + "\n".join(lines_to_add) + "\n")
+                        gf.write("\nsource/\n")
 
                 git_path = r"C:\Program Files\Git\cmd\git.exe"
                 if not os.path.exists(git_path):
                     git_path = "git"
 
-                subprocess.run([git_path, "config", "gc.auto", "0"], cwd=BASE_DIR, check=False, timeout=15)
-                subprocess.run([git_path, "add", "."], cwd=BASE_DIR, check=True, timeout=120)
+                # Nonaktifkan auto gc agar tidak memicu penghapusan folder .git/objects/xx saat file sedang terkunci
+                subprocess.run(f'"{git_path}" config gc.auto 0', cwd=BASE_DIR, shell=True, check=False, timeout=15)
+                subprocess.run(f'"{git_path}" add .', cwd=BASE_DIR, shell=True, check=True, timeout=60, input="n\n", text=True)
                 
                 commit_res = subprocess.run(
-                    [git_path, "commit", "-m", f"Update dashboard & data on {waktu_sekarang}"],
-                    cwd=BASE_DIR, capture_output=True, text=True, timeout=60
+                    f'"{git_path}" commit -m "Update dashboard & data on {waktu_sekarang}"',
+                    cwd=BASE_DIR, shell=True, capture_output=True, text=True, timeout=30, input="n\n"
                 )
                 if commit_res.returncode != 0 and "nothing to commit" not in (commit_res.stdout + commit_res.stderr).lower():
                     raise subprocess.CalledProcessError(commit_res.returncode, commit_res.args, output=commit_res.stdout, stderr=commit_res.stderr)
 
-                subprocess.run([git_path, "push"], cwd=BASE_DIR, check=True, timeout=300)
+                subprocess.run(f'"{git_path}" push', cwd=BASE_DIR, shell=True, check=True, timeout=120, input="n\n", text=True)
                 print("[SUKSES] Perubahan berhasil di-push otomatis ke GitHub! 🎉")
             except subprocess.CalledProcessError as git_err:
                 print(f"[WARNING] Gagal auto-push ke GitHub: {git_err}")
