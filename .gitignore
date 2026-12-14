@@ -1,1 +1,8 @@
 source/
+
+log_proses_survey.xlsx
+*.exe
+*.spec
+build/
+dist/
+__pycache__/
