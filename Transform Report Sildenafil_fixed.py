@@ -227,7 +227,9 @@ for nama_file_excel in files_in_source:
 
             img_obj = gambar_per_baris[row]
             try:
-                if hasattr(img_obj, 'image'):
+                if os.path.exists(path_simpan_foto):
+                    pass  # foto sudah ada, tidak ditulis ulang
+                elif hasattr(img_obj, 'image'):
                     img_obj.image.save(path_simpan_foto)
                 elif hasattr(img_obj, 'ref') and hasattr(img_obj.ref, 'read'):
                     img_obj.ref.seek(0)
@@ -2072,15 +2074,20 @@ if semua_data_gabungan:
         print(f"10. File Log Detail disimpan di               : '{FILE_LOG}'")
         print(f"11. File Peta HTML (Visualisasi Titik)        : '{FILE_HTML_PETA}'")
         
-        # --- AUTO-PUSH KE GITHUB (AMAN JIKA GIT TIDAK ADA ATAU ADA LOCK) ---
+        # --- AUTO-PUSH KE GITHUB ---
         print("\n-> Sedang melakukan Auto-Sync & Push ke GitHub...")
-        if shutil.which("git") is None:
-            print("[INFO] Program Git tidak terdeteksi di perangkat ini.")
-            print("[INFO] Proses Excel & Dashboard GIS Selesai dengan sukses! Fitur auto-push ke GitHub dilewati.")
+        git_path = shutil.which("git")
+        if git_path is None:
+            print("[INFO] Git tidak terdeteksi, auto-push dilewati.")
         else:
+            def run_git(args, batas):
+                print(f"\n[GIT] git {' '.join(args)}", flush=True)
+                mulai = datetime.now()
+                subprocess.run([git_path] + args, cwd=BASE_DIR, check=True,
+                               timeout=batas, stdin=subprocess.DEVNULL)
+                print(f"[GIT] selesai dalam {(datetime.now() - mulai).total_seconds():.0f} detik")
+
             try:
-                waktu_sekarang = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                
                 gitignore_path = os.path.join(BASE_DIR, ".gitignore")
                 ignore_content = ""
                 if os.path.exists(gitignore_path):
@@ -2090,32 +2097,26 @@ if semua_data_gabungan:
                     with open(gitignore_path, "a", encoding="utf-8") as gf:
                         gf.write("\nsource/\n")
 
-                git_path = r"C:\Program Files\Git\cmd\git.exe"
-                if not os.path.exists(git_path):
-                    git_path = "git"
+                run_git(["config", "gc.auto", "0"], 30)
+                run_git(["add", "."], 900)
 
-                # Nonaktifkan auto gc agar tidak memicu penghapusan folder .git/objects/xx saat file sedang terkunci
-                subprocess.run(f'"{git_path}" config gc.auto 0', cwd=BASE_DIR, shell=True, check=False, timeout=15)
-                subprocess.run(f'"{git_path}" add .', cwd=BASE_DIR, shell=True, check=True, timeout=60, input="n\n", text=True)
-                
-                commit_res = subprocess.run(
-                    f'"{git_path}" commit -m "Update dashboard & data on {waktu_sekarang}"',
-                    cwd=BASE_DIR, shell=True, capture_output=True, text=True, timeout=30, input="n\n"
-                )
-                if commit_res.returncode != 0 and "nothing to commit" not in (commit_res.stdout + commit_res.stderr).lower():
-                    raise subprocess.CalledProcessError(commit_res.returncode, commit_res.args, output=commit_res.stdout, stderr=commit_res.stderr)
+                ada_perubahan = subprocess.run(
+                    [git_path, "diff", "--cached", "--quiet"], cwd=BASE_DIR, timeout=300
+                ).returncode != 0
+                if ada_perubahan:
+                    waktu = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    run_git(["commit", "-q", "-m", f"Update dashboard & data on {waktu}"], 300)
 
-                subprocess.run(f'"{git_path}" push', cwd=BASE_DIR, shell=True, check=True, timeout=120, input="n\n", text=True)
-                print("[SUKSES] Perubahan berhasil di-push otomatis ke GitHub! 🎉")
+                run_git(["push", "--progress"], 1800)
+                print("[SUKSES] Perubahan berhasil di-push ke GitHub!")
             except subprocess.CalledProcessError as git_err:
                 print(f"[WARNING] Gagal auto-push ke GitHub: {git_err}")
-                print("[INFO] Tips jika muncul 'Deletion of directory .git/objects/... failed': tutup aplikasi/editor/antivirus yang mengunci folder .git, lalu jalankan 'git gc --prune=now' secara manual.")
-            except subprocess.TimeoutExpired:
-                print("[WARNING] Proses Git melebihi batas waktu (timeout).")
-        
+            except subprocess.TimeoutExpired as git_err:
+                print(f"[WARNING] Git timeout pada perintah: {git_err.cmd}")
+
     except PermissionError as e:
         print(f"\n[ERROR] Gagal menyimpan file karena sedang dibuka di Microsoft Excel! ({e})")
 else:
     print("[WARNING] Total baris gabungan kosong.")
 
-print("\n=== [SELESAI ALL PROCESS] == Dashboard Updated Successfully ==")
+print("\n=== [SELESAI ALL PROCESS] ===")
