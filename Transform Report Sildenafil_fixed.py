@@ -23,9 +23,92 @@ FILE_MAPPING = os.path.join(BASE_DIR, "mapping_surveyor.xlsx")
 FILE_LOG = os.path.join(BASE_DIR, "log_proses_survey.xlsx")
 FILE_HTML_PETA = os.path.join(BASE_DIR, "index.html")
 
+# Konfigurasi Google Drive (susunan subfolder sama dengan folder image/)
+GDRIVE_ROOT_FOLDER_URL = "https://drive.google.com/drive/folders/1MtFixCfWes6EdAaY5t_jxjRXhTRGznI8"
+FILE_GDRIVE_JSON = os.path.join(BASE_DIR, "gdrive_images.json")
+FILE_GDRIVE_XLSX = os.path.join(BASE_DIR, "gdrive_images.xlsx")
+
 for direktori in [DIR_SOURCE, DIR_IMAGE, DIR_OUTPUT]:
     if not os.path.exists(direktori):
         os.makedirs(direktori)
+
+
+def normalize_gdrive_url(raw_url_or_id):
+    """Mengubah link share Google Drive atau File ID menjadi URL gambar langsung."""
+    if not raw_url_or_id:
+        return ""
+    val = str(raw_url_or_id).strip()
+    if not val or val.lower() == "nan":
+        return ""
+
+    if "lh3.googleusercontent.com/d/" in val or "drive.google.com/uc?" in val:
+        return val
+
+    match_d = re.search(r"/d/([a-zA-Z0-9_-]{15,})", val)
+    match_id = re.search(r"[?&]id=([a-zA-Z0-9_-]{15,})", val)
+    file_id = ""
+    if match_d:
+        file_id = match_d.group(1)
+    elif match_id:
+        file_id = match_id.group(1)
+    elif re.fullmatch(r"[a-zA-Z0-9_-]{15,}", val):
+        file_id = val
+
+    if file_id:
+        return f"https://drive.google.com/uc?export=view&id={file_id}"
+    return val
+
+
+def load_gdrive_lookup():
+    """Memuat pemetaan foto Google Drive dari gdrive_images.json atau gdrive_images.xlsx jika ada."""
+    lookup = {}
+    if os.path.exists(FILE_GDRIVE_JSON):
+        try:
+            with open(FILE_GDRIVE_JSON, "r", encoding="utf-8") as f_gd:
+                raw_gd = json.load(f_gd)
+                if isinstance(raw_gd, dict):
+                    for k, v in raw_gd.items():
+                        key_norm = str(k).strip().replace("\\", "/")
+                        if isinstance(v, list):
+                            urls = [normalize_gdrive_url(u) for u in v if normalize_gdrive_url(u)]
+                            if urls:
+                                lookup[key_norm] = urls
+                        else:
+                            u = normalize_gdrive_url(v)
+                            if u:
+                                lookup[key_norm] = [u]
+        except Exception as e:
+            print(f"[WARNING] Gagal membaca gdrive_images.json: {e}")
+
+    if os.path.exists(FILE_GDRIVE_XLSX):
+        try:
+            df_gd = pd.read_excel(FILE_GDRIVE_XLSX)
+            for _, r in df_gd.iterrows():
+                url_norm = normalize_gdrive_url(r.get("Drive URL / ID", r.get("Drive Link", r.get("File ID", ""))))
+                if not url_norm:
+                    continue
+                keys = []
+                if pd.notna(r.get("Local Path")):
+                    keys.append(str(r.get("Local Path")).strip().replace("\\", "/"))
+                sid = str(r.get("Surveyor ID", "")).strip() if pd.notna(r.get("Surveyor ID")) else ""
+                cid = str(r.get("Surveyee ID", "")).strip() if pd.notna(r.get("Surveyee ID")) else ""
+                if sid and cid:
+                    keys.append(f"{sid}__{cid}")
+                if cid:
+                    keys.append(cid)
+                for k in keys:
+                    if k:
+                        lookup.setdefault(k, [])
+                        if url_norm not in lookup[k]:
+                            lookup[k].append(url_norm)
+        except Exception as e:
+            print(f"[WARNING] Gagal membaca gdrive_images.xlsx: {e}")
+
+    return lookup
+
+
+gdrive_lookup = load_gdrive_lookup()
+print(f"-> Mapping Google Drive dimuat: {len(gdrive_lookup)} entri ditemukan.")
 
 # Load Logo Images as Base64 (if available)
 logo_50_base64 = ""
@@ -228,7 +311,7 @@ for nama_file_excel in files_in_source:
             img_obj = gambar_per_baris[row]
             try:
                 if os.path.exists(path_simpan_foto):
-                    pass  # foto sudah ada, tidak ditulis ulang
+                    pass  # foto sudah ada di lokal, tidak ditulis ulang
                 elif hasattr(img_obj, 'image'):
                     img_obj.image.save(path_simpan_foto)
                 elif hasattr(img_obj, 'ref') and hasattr(img_obj.ref, 'read'):
@@ -241,9 +324,24 @@ for nama_file_excel in files_in_source:
                         f.write(img_obj.fp.read())
                 
                 total_foto_diekstrak += 1
-                path_simpan_relatif_list.append(path_simpan_relatif)
-                status_foto_log = "SUKSES"
-                keterangan_foto_log = path_simpan_foto
+
+                # Seluruh referensi foto diarahkan ke Google Drive (via mapping File ID/URL)
+                gd_match = (
+                    gdrive_lookup.get(path_simpan_relatif)
+                    or gdrive_lookup.get(nama_file_foto)
+                    or gdrive_lookup.get(f"{surveyor_id_str}__{surveyee_id_str}")
+                    or gdrive_lookup.get(surveyee_id_str)
+                )
+                if gd_match:
+                    resolved_img_url = gd_match[0]
+                    status_foto_log = "SUKSES (GDrive)"
+                else:
+                    # Fallback ke link folder Google Drive utama jika File ID spesifik belum dipetakan
+                    resolved_img_url = GDRIVE_ROOT_FOLDER_URL
+                    status_foto_log = "SUKSES (Folder GDrive)"
+
+                path_simpan_relatif_list.append(resolved_img_url)
+                keterangan_foto_log = f"{resolved_img_url} | Lokal: {path_simpan_relatif}"
             except Exception as e:
                 total_foto_gagal += 1
                 status_foto_log = "GAGAL"
@@ -462,7 +560,8 @@ if semua_data_gabungan:
         payload_data = {
             "surveyData": list_data_peta,
             "masterSurveyor": master_list_json,
-            "lastUpdate": last_update_str
+            "lastUpdate": last_update_str,
+            "gdriveRootUrl": GDRIVE_ROOT_FOLDER_URL
         }
         data_json = json.dumps(payload_data)
 
@@ -479,7 +578,6 @@ if semua_data_gabungan:
         *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
         html, body { height: 100%; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f1f5f9; color: #1e293b; overflow-x: hidden; }
         
-        /* Navigation / Header */
         header {
             min-height: 70px;
             background-color: #ffffff;
@@ -507,186 +605,45 @@ if semua_data_gabungan:
             gap: 8px;
             flex-wrap: wrap;
         }
-        .header-logos {
-            display: inline-flex;
-            gap: 6px;
-            align-items: center;
-            margin-left: 4px;
-            vertical-align: middle;
-        }
-        .header-logos img {
-            height: clamp(38px, 5vw, 56px);
-            width: auto;
-            object-fit: contain;
-            border-radius: 4px;
-        }
-        .header-right {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            flex-wrap: wrap;
-        }
-        .last-update-pill {
-            font-size: 11px;
-            font-weight: normal;
-            color: #64748b;
-            background: #f8fafc;
-            padding: 4px 8px;
-            border: 1px solid #cbd5e1;
-            border-radius: 4px;
-            white-space: nowrap;
-        }
-        .nav-buttons {
-            display: flex;
-            gap: 8px;
-            flex-wrap: wrap;
-            align-items: center;
-        }
-        .nav-btn {
-            background: #e2e8f0;
-            color: #334155;
-            border: none;
-            padding: 7px 12px;
-            border-radius: 6px;
-            font-size: 11px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.2s;
-            white-space: nowrap;
-        }
+        .header-logos { display: inline-flex; gap: 6px; align-items: center; margin-left: 4px; vertical-align: middle; }
+        .header-logos img { height: clamp(38px, 5vw, 56px); width: auto; object-fit: contain; border-radius: 4px; }
+        .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .last-update-pill { font-size: 11px; font-weight: normal; color: #64748b; background: #f8fafc; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 4px; white-space: nowrap; }
+        .nav-buttons { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+        .nav-btn { background: #e2e8f0; color: #334155; border: none; padding: 7px 12px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.2s; white-space: nowrap; }
         .nav-btn.active { background: #2563eb; color: white; }
         .nav-btn:hover { opacity: 0.92; }
 
-        /* Lang Switcher Buttons */
         .lang-switch { display: flex; gap: 4px; background: #e2e8f0; padding: 2px; border-radius: 6px; }
         .lang-btn { background: transparent; border: none; padding: 4px 8px; font-size: 10px; font-weight: bold; cursor: pointer; border-radius: 4px; color: #475569; }
         .lang-btn.active { background: #ffffff; color: #2563eb; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
 
-        /* Views Container - offset dinamis mengikuti tinggi header aktual */
-        .view-container {
-            --header-offset: 88px;
-            margin-top: var(--header-offset);
-            height: calc(100dvh - var(--header-offset));
-            width: 100%;
-            position: relative;
-            overflow: hidden;
-        }
-
-        .view-page {
-            position: absolute;
-            inset: 0;
-            width: 100%;
-            height: 100%;
-            display: none;
-            background: #f1f5f9;
-            overflow-y: auto;
-            overflow-x: hidden;
-        }
+        .view-container { --header-offset: 88px; margin-top: var(--header-offset); height: calc(100dvh - var(--header-offset)); width: 100%; position: relative; overflow: hidden; }
+        .view-page { position: absolute; inset: 0; width: 100%; height: 100%; display: none; background: #f1f5f9; overflow-y: auto; overflow-x: hidden; }
         .view-page.active { display: flex; flex-direction: column; }
 
-        /* Summary Table View Styles */
-        .table-content {
-            padding: 18px 16px 28px 16px;
-            max-width: 1400px;
-            margin: 0 auto;
-            width: 100%;
-        }
-        .filter-bar {
-            background: white;
-            padding: 14px;
-            border-radius: 8px;
-            border: 1px solid #cbd5e1;
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-            gap: 12px;
-            align-items: end;
-            margin-bottom: 18px;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.02);
-        }
+        .table-content { padding: 18px 16px 28px 16px; max-width: 1400px; margin: 0 auto; width: 100%; }
+        .filter-bar { background: white; padding: 14px; border-radius: 8px; border: 1px solid #cbd5e1; display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; align-items: end; margin-bottom: 18px; box-shadow: 0 2px 4px rgba(0,0,0,0.02); }
         .filter-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
         .filter-field label { font-size: 11px; font-weight: 600; color: #64748b; }
-        .filter-field select {
-            width: 100%;
-            padding: 8px 10px;
-            border-radius: 6px;
-            border: 1px solid #cbd5e1;
-            font-size: 12px;
-            background: #f8fafc;
-            outline: none;
-        }
-        .filter-actions {
-            display: flex;
-            align-items: stretch;
-            gap: 8px;
-            flex-wrap: wrap;
-            grid-column: 1 / -1;
-        }
-        @media (min-width: 900px) {
-            .filter-actions {
-                grid-column: auto;
-                align-items: flex-end;
-                justify-content: flex-end;
-            }
-        }
-        .btn-reset {
-            padding: 8px 14px;
-            background: #cbd5e1;
-            color: #0f172a;
-            border: none;
-            border-radius: 6px;
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            white-space: nowrap;
-        }
-        .btn-excel {
-            padding: 8px 14px;
-            background: #059669;
-            color: white;
-            border: none;
-            border-radius: 6px;
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            gap: 6px;
-            white-space: nowrap;
-        }
-        
-        .summary-cards {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-            gap: 14px;
-            margin-bottom: 18px;
-        }
-        .scard {
-            background: white;
-            padding: 14px 16px;
-            border-radius: 8px;
-            border: 1px solid #cbd5e1;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.02);
-        }
+        .filter-field select { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 12px; background: #f8fafc; outline: none; }
+        .filter-actions { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; grid-column: 1 / -1; }
+        @media (min-width: 900px) { .filter-actions { grid-column: auto; align-items: flex-end; justify-content: flex-end; } }
+        .btn-reset { padding: 8px 14px; background: #cbd5e1; color: #0f172a; border: none; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+        .btn-excel { padding: 8px 14px; background: #059669; color: white; border: none; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+
+        .summary-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px; }
+        .scard { background: white; padding: 14px 16px; border-radius: 8px; border: 1px solid #cbd5e1; box-shadow: 0 2px 4px rgba(0,0,0,0.02); }
         .scard h4 { margin: 0 0 6px 0; font-size: 11px; color: #64748b; text-transform: uppercase; line-height: 1.35; }
         .scard .sval { font-size: clamp(17px, 2vw, 22px); font-weight: bold; color: #0f172a; word-break: break-word; }
 
-        /* Toggle Summary Buttons */
         .summary-toggle-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 10px; }
         .summary-title { font-weight: 600; font-size: 14px; color: #0f172a; }
         .toggle-group { display: flex; gap: 6px; background: #e2e8f0; padding: 3px; border-radius: 6px; }
         .toggle-btn { background: transparent; border: none; padding: 5px 12px; font-size: 11px; font-weight: 600; cursor: pointer; border-radius: 4px; color: #475569; transition: all 0.2s; white-space: nowrap; }
         .toggle-btn.active { background: #2563eb; color: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
 
-        .table-responsive {
-            background: white;
-            border-radius: 8px;
-            border: 1px solid #cbd5e1;
-            overflow-x: auto;
-            -webkit-overflow-scrolling: touch;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.02);
-            margin-bottom: 22px;
-        }
+        .table-responsive { background: white; border-radius: 8px; border: 1px solid #cbd5e1; overflow-x: auto; -webkit-overflow-scrolling: touch; box-shadow: 0 2px 4px rgba(0,0,0,0.02); margin-bottom: 22px; }
         table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; min-width: 520px; }
         th, td { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; }
         th { background: #f8fafc; font-weight: 600; color: #475569; position: sticky; top: 0; z-index: 10; }
@@ -698,60 +655,18 @@ if semua_data_gabungan:
         .badge-asm { background: #d1fae5; color: #065f46; }
         .badge-tss { background: #fae8ff; color: #86198f; }
 
-        /* Label Status persis gaya badge Role: hijau Active, merah Inactive */
         .status-badge-active { background: #dcfce7; color: #15803d; padding: 3px 8px; border-radius: 4px; font-size: 10px; font-weight: 600; margin-left: 6px; display: inline-block; cursor: help; }
         .status-badge-inactive { background: #fee2e2; color: #b91c1c; padding: 3px 8px; border-radius: 4px; font-size: 10px; font-weight: 600; margin-left: 6px; display: inline-block; cursor: help; }
 
         .bottom-cta { margin-top: 10px; display: flex; justify-content: flex-end; }
-        .btn-open-map {
-            padding: 10px 18px;
-            background: #2563eb;
-            color: white;
-            border: none;
-            border-radius: 6px;
-            font-weight: 600;
-            cursor: pointer;
-            font-size: 12px;
-        }
+        .btn-open-map { padding: 10px 18px; background: #2563eb; color: white; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 12px; }
 
-        /* Map View Styles */
         .map-layout { display: flex; height: 100%; width: 100%; position: relative; overflow: hidden; }
-        .sidebar {
-            width: clamp(280px, 28vw, 390px);
-            flex-shrink: 0;
-            background-color: #ffffff;
-            border-right: 1px solid #cbd5e1;
-            display: flex;
-            flex-direction: column;
-            padding: 14px;
-            gap: 10px;
-            z-index: 1000;
-            box-shadow: 4px 0 15px rgba(0,0,0,0.05);
-            overflow-y: auto;
-            -webkit-overflow-scrolling: touch;
-        }
+        .sidebar { width: clamp(280px, 28vw, 390px); flex-shrink: 0; background-color: #ffffff; border-right: 1px solid #cbd5e1; display: flex; flex-direction: column; padding: 14px; gap: 10px; z-index: 1000; box-shadow: 4px 0 15px rgba(0,0,0,0.05); overflow-y: auto; -webkit-overflow-scrolling: touch; }
         .sidebar-filter { display: flex; flex-direction: column; gap: 3px; }
         .sidebar-filter label { font-size: 11px; font-weight: 600; color: #64748b; }
-        .sidebar-filter select {
-            width: 100%;
-            padding: 7px 10px;
-            border-radius: 6px;
-            border: 1px solid #cbd5e1;
-            background-color: #f8fafc;
-            color: #1e293b;
-            font-size: 12px;
-            outline: none;
-        }
-        .outlet-list {
-            flex: 1;
-            min-height: 120px;
-            overflow-y: auto;
-            -webkit-overflow-scrolling: touch;
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-            padding-right: 2px;
-        }
+        .sidebar-filter select { width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background-color: #f8fafc; color: #1e293b; font-size: 12px; outline: none; }
+        .outlet-list { flex: 1; min-height: 120px; overflow-y: auto; -webkit-overflow-scrolling: touch; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
         .outlet-item { background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 8px 10px; border-radius: 6px; cursor: pointer; transition: background-color 0.15s ease, border-color 0.15s ease; }
         .outlet-item:hover { border-color: #2563eb; background-color: #eff6ff; }
         .outlet-item.active { border-color: #2563eb; background-color: #dbeafe; }
@@ -760,52 +675,19 @@ if semua_data_gabungan:
         .map-canvas-wrap { position: relative; flex: 1; height: 100%; min-width: 0; min-height: 220px; }
         #map { height: 100%; width: 100%; z-index: 1; }
 
-        /* Map Loading Overlay Bar */
-        .map-loading-overlay {
-            position: absolute;
-            inset: 0;
-            background: rgba(241, 245, 249, 0.88);
-            backdrop-filter: blur(2px);
-            z-index: 2000;
-            display: none;
-            align-items: center;
-            justify-content: center;
-            padding: 16px;
-        }
+        .map-loading-overlay { position: absolute; inset: 0; background: rgba(241, 245, 249, 0.88); backdrop-filter: blur(2px); z-index: 2000; display: none; align-items: center; justify-content: center; padding: 16px; }
         .map-loading-overlay.active { display: flex; }
-        .map-loading-box {
-            background: #ffffff;
-            border: 1px solid #cbd5e1;
-            border-radius: 10px;
-            padding: 16px 20px;
-            width: 100%;
-            max-width: 360px;
-            box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12);
-        }
+        .map-loading-box { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 16px 20px; width: 100%; max-width: 360px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12); }
         .map-loading-title { font-size: 13px; font-weight: 700; color: #0f172a; margin-bottom: 6px; }
         .map-loading-sub { font-size: 11px; color: #64748b; margin-bottom: 10px; display: flex; justify-content: space-between; gap: 8px; }
         .progress-track { width: 100%; height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
         .progress-fill { width: 0%; height: 100%; background: linear-gradient(90deg, #2563eb, #0ea5e9); border-radius: 999px; transition: width 0.1s ease-out; }
 
-        /* Tablet & Mobile Responsive Breakpoints */
         @media (max-width: 900px) {
             .map-layout { flex-direction: column-reverse; }
-            .sidebar {
-                width: 100%;
-                height: 44%;
-                max-height: none;
-                border-right: none;
-                border-top: 1px solid #cbd5e1;
-                padding: 12px;
-                gap: 8px;
-            }
-            .map-canvas-wrap {
-                width: 100%;
-                height: 56%;
-                flex: none;
-            }
+            .sidebar { width: 100%; height: 44%; max-height: none; border-right: none; border-top: 1px solid #cbd5e1; padding: 12px; gap: 8px; }
+            .map-canvas-wrap { width: 100%; height: 56%; flex: none; }
         }
-
         @media (max-width: 640px) {
             header { padding: 8px 12px; }
             .header-right { width: 100%; justify-content: space-between; }
@@ -822,10 +704,7 @@ if semua_data_gabungan:
             .btn-open-map { width: 100%; text-align: center; }
             .sidebar { height: 48%; padding: 10px; }
         }
-
-        @media (max-width: 400px) {
-            .summary-cards { grid-template-columns: 1fr; }
-        }
+        @media (max-width: 400px) { .summary-cards { grid-template-columns: 1fr; } }
 
         ::-webkit-scrollbar { width: 5px; height: 5px; }
         ::-webkit-scrollbar-track { background: #f1f5f9; }
@@ -857,7 +736,6 @@ if semua_data_gabungan:
     </header>
 
     <div class="view-container">
-        <!-- VIEW 1: TABEL RINGKASAN TARGET VS ACTUAL (CASCADING FILTER) -->
         <div id="viewTable" class="view-page active">
             <div class="table-content">
                 <div class="filter-bar">
@@ -914,7 +792,6 @@ if semua_data_gabungan:
                     </div>
                 </div>
 
-                <!-- TABEL SUMMARY DENGAN PILIHAN TOGGLE (REGION / ASM) -->
                 <div class="summary-toggle-bar">
                     <div id="summaryTableHeaderTitle" class="summary-title" data-i18n="regionSummaryTitle">📋 Ringkasan Performa Per Region (RSM)</div>
                     <div class="toggle-group">
@@ -925,17 +802,12 @@ if semua_data_gabungan:
                 <div class="table-responsive">
                     <table>
                         <thead>
-                            <tr id="summaryTableHeadRow">
-                                <!-- Dinamis via JS tergantung mode region / asm -->
-                            </tr>
+                            <tr id="summaryTableHeadRow"></tr>
                         </thead>
-                        <tbody id="summaryTableHeaderBody">
-                            <!-- Diisi via JavaScript -->
-                        </tbody>
+                        <tbody id="summaryTableHeaderBody"></tbody>
                     </table>
                 </div>
 
-                <!-- TABEL UTAMA DETAIL SURVEYOR -->
                 <div style="margin-bottom: 8px; font-weight: 600; font-size: 14px; color: #0f172a;" data-i18n="detailTableTitle">📊 Detail Performa Per Surveyor</div>
                 <div class="table-responsive">
                     <table>
@@ -949,9 +821,7 @@ if semua_data_gabungan:
                                 <th style="text-align: center;"><span data-i18n="thCustPkg">Customer Sildenafil Package</span><br><small style="font-weight: normal; color: #64748b;" data-i18n="thActualVsTarget">(Aktual vs Target)</small></th>
                             </tr>
                         </thead>
-                        <tbody id="summaryTableBody">
-                            <!-- Diisi via JavaScript -->
-                        </tbody>
+                        <tbody id="summaryTableBody"></tbody>
                     </table>
                 </div>
                 <div class="bottom-cta">
@@ -960,7 +830,6 @@ if semua_data_gabungan:
             </div>
         </div>
 
-        <!-- VIEW 2: PETA GIS & SEBARAN -->
         <div id="viewMap" class="view-page">
             <div class="map-layout">
                 <div class="sidebar">
@@ -1021,8 +890,8 @@ if semua_data_gabungan:
         const rawPayload = __PAYLOAD_JSON_PLACEHOLDER__;
         const surveyData = rawPayload.surveyData || [];
         const masterSurveyor = rawPayload.masterSurveyor || [];
+        const gdriveRootUrl = rawPayload.gdriveRootUrl || "https://drive.google.com/drive/folders/1MtFixCfWes6EdAaY5t_jxjRXhTRGznI8";
 
-        // Pra-indeks surveyData per surveyor_id agar render tabel tidak melakukan filter berulang
         const surveyBySurveyorId = {};
         surveyData.forEach(item => {
             const sid = item.surveyor_id;
@@ -1051,22 +920,13 @@ if semua_data_gabungan:
 
         function formatSurveyorTooltip(role, status) {
             const r = role || '-';
-            if (status === 'Inactive') {
-                return `${r} status Inactive - Vacant`;
-            }
-            return `${r} status Active`;
+            return status === 'Inactive' ? `${r} status Inactive - Vacant` : `${r} status Active`;
         }
 
         function escapeAttr(str) {
-            return String(str || '')
-                .replace(/&/g, '&amp;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;');
+            return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         }
 
-        // Nama surveyor tetap normal; hanya bagian (Active) / (Inactive) yang jadi label badge
         function renderSurveyorLabelHtml(name, role, status) {
             const safeName = escapeAttr(name || 'Unknown');
             const tooltipText = escapeAttr(formatSurveyorTooltip(role, status));
@@ -1074,7 +934,6 @@ if semua_data_gabungan:
             return `<b>${safeName}</b><span class="${badgeClass}" title="${tooltipText}">(${status})</span>`;
         }
 
-        // --- Multi-Language Dictionary ---
         const translations = {
             id: {
                 mainTitle: "🗺️ Sildenafil Package Dashboard",
@@ -1109,6 +968,7 @@ if semua_data_gabungan:
                 mapTotalStatTitle: "Total Titik Sebaran Peta",
                 mapOutletListTitle: "Daftar Outlet Terfilter:",
                 mapPopupMapsBtn: "🗺️ Buka Rute ke Google Maps",
+                mapPopupGdriveBtn: "📁 Buka Folder Foto di Google Drive",
                 mapPopupNoPhoto: "Tidak ada foto.",
                 mapPopupPhotoLabel: "Foto",
                 regionSummaryTitle: "📋 Ringkasan Performa Per Region (RSM)",
@@ -1152,6 +1012,7 @@ if semua_data_gabungan:
                 mapTotalStatTitle: "Total Map Distribution Points",
                 mapOutletListTitle: "Filtered Outlet List:",
                 mapPopupMapsBtn: "🗺️ Open Route in Google Maps",
+                mapPopupGdriveBtn: "📁 Open Photo Folder in Google Drive",
                 mapPopupNoPhoto: "No photos available.",
                 mapPopupPhotoLabel: "Photo",
                 regionSummaryTitle: "📋 Performance Summary Per Region (RSM)",
@@ -1165,7 +1026,7 @@ if semua_data_gabungan:
         };
 
         let currentLang = 'id';
-        let currentSummaryMode = 'region'; // 'region' or 'asm'
+        let currentSummaryMode = 'region';
 
         function syncHeaderOffset() {
             const hdr = document.querySelector('header');
@@ -1183,7 +1044,6 @@ if semua_data_gabungan:
             currentSummaryMode = mode;
             document.getElementById('toggleRegionBtn').classList.toggle('active', mode === 'region');
             document.getElementById('toggleAsmBtn').classList.toggle('active', mode === 'asm');
-            
             const titleEl = document.getElementById('summaryTableHeaderTitle');
             if (mode === 'region') {
                 titleEl.setAttribute('data-i18n', 'regionSummaryTitle');
@@ -1199,83 +1059,49 @@ if semua_data_gabungan:
             currentLang = lang;
             document.getElementById('btnLangId').classList.toggle('active', lang === 'id');
             document.getElementById('btnLangEn').classList.toggle('active', lang === 'en');
-            
             document.querySelectorAll('[data-i18n]').forEach(el => {
                 const key = el.getAttribute('data-i18n');
-                if (translations[currentLang][key]) {
-                    el.textContent = translations[currentLang][key];
-                }
+                if (translations[currentLang][key]) el.textContent = translations[currentLang][key];
             });
-
             populateTableRegionDropdown();
             populateTableAsmDropdown(document.getElementById('tableRegionFilter').value);
-            populateTableSurveyorDropdown(
-                document.getElementById('tableRegionFilter').value,
-                document.getElementById('tableAsmFilter').value,
-                document.getElementById('tablePositionFilter').value
-            );
-
+            populateTableSurveyorDropdown(document.getElementById('tableRegionFilter').value, document.getElementById('tableAsmFilter').value, document.getElementById('tablePositionFilter').value);
             renderTableData();
-
             if (map && document.getElementById('viewMap').classList.contains('active')) {
                 populateMapAsmDropdown(surveyData);
                 populateMapSurveyorDropdown(surveyData);
                 populateMapOutletDropdown(surveyData);
-                renderMapDashboard(
-                    document.getElementById('mapRegionFilter').value,
-                    document.getElementById('mapAsmFilter').value,
-                    document.getElementById('mapSurveyorFilter').value,
-                    document.getElementById('mapOutletFilter').value
-                );
+                renderMapDashboard(document.getElementById('mapRegionFilter').value, document.getElementById('mapAsmFilter').value, document.getElementById('mapSurveyorFilter').value, document.getElementById('mapOutletFilter').value);
             }
             syncHeaderOffset();
         }
 
-        const targetPerPerson = {
-            "SBD": { pkg: 600, cust: 300 },
-            "MSD": { pkg: 200, cust: 100 },
-            "ASM": { pkg: 40, cust: 4 },
-            "TSS": { pkg: 20, cust: 2 }
-        };
-
+        const targetPerPerson = { "SBD": { pkg: 600, cust: 300 }, "MSD": { pkg: 200, cust: 100 }, "ASM": { pkg: 40, cust: 4 }, "TSS": { pkg: 20, cust: 2 } };
         const fmtNum = (num) => Number(num || 0).toLocaleString('en-US');
-
         let surveyorColorMap = {};
         let map, markersLayer;
         let mapRenderToken = 0;
 
         function switchView(viewName) {
-            // Batalkan proses chunked peta yang sedang berjalan agar pindah tab instan
             mapRenderToken++;
             hideMapLoadingOverlay();
-
             document.getElementById('viewTable').classList.remove('active');
             document.getElementById('viewMap').classList.remove('active');
             document.getElementById('btnTableView').classList.remove('active');
             document.getElementById('btnMapView').classList.remove('active');
-
             if (viewName === 'table') {
                 document.getElementById('viewTable').classList.add('active');
                 document.getElementById('btnTableView').classList.add('active');
             } else {
                 document.getElementById('viewMap').classList.add('active');
                 document.getElementById('btnMapView').classList.add('active');
-                if (!map) {
-                    initMap();
-                } else {
-                    map.invalidateSize();
-                }
-                renderMapDashboard(
-                    document.getElementById('mapRegionFilter').value,
-                    document.getElementById('mapAsmFilter').value,
-                    document.getElementById('mapSurveyorFilter').value,
-                    document.getElementById('mapOutletFilter').value
-                );
+                if (!map) initMap();
+                else map.invalidateSize();
+                renderMapDashboard(document.getElementById('mapRegionFilter').value, document.getElementById('mapAsmFilter').value, document.getElementById('mapSurveyorFilter').value, document.getElementById('mapOutletFilter').value);
             }
             syncHeaderOffset();
         }
 
-        // --- CASCADING TABLE FILTERS ---
         function getTableFilteredMasters(reg, asm, pos, srv) {
             return masterSurveyor.filter(m => {
                 if (reg && reg !== 'ALL' && m.region !== reg) return false;
@@ -1296,55 +1122,33 @@ if semua_data_gabungan:
         function populateTableRegionDropdown() {
             const regSelect = document.getElementById('tableRegionFilter');
             const currentVal = regSelect.value;
-            const defaultText = translations[currentLang].optAllRegions;
-            regSelect.innerHTML = `<option value="ALL">${defaultText}</option>`;
+            regSelect.innerHTML = `<option value="ALL">${translations[currentLang].optAllRegions}</option>`;
             const regions = [...new Set(masterSurveyor.map(m => m.region))].filter(r => r && r !== '-').sort();
-            regions.forEach(r => {
-                const opt = document.createElement('option');
-                opt.value = r; opt.textContent = r;
-                regSelect.appendChild(opt);
-            });
+            regions.forEach(r => { const opt = document.createElement('option'); opt.value = r; opt.textContent = r; regSelect.appendChild(opt); });
             regSelect.value = regions.includes(currentVal) ? currentVal : 'ALL';
         }
 
         function populateTableAsmDropdown(region) {
             const asmSelect = document.getElementById('tableAsmFilter');
             const currentVal = asmSelect.value;
-            const defaultText = translations[currentLang].optAllAsms;
-            asmSelect.innerHTML = `<option value="ALL">${defaultText}</option>`;
-            
+            asmSelect.innerHTML = `<option value="ALL">${translations[currentLang].optAllAsms}</option>`;
             let subset = masterSurveyor;
-            if (region && region !== 'ALL') {
-                subset = subset.filter(m => m.region === region);
-            }
+            if (region && region !== 'ALL') subset = subset.filter(m => m.region === region);
             const asms = [...new Set(subset.map(m => m.asm))].filter(a => a && a !== '-').sort();
-            asms.forEach(a => {
-                const opt = document.createElement('option');
-                opt.value = a; opt.textContent = a;
-                asmSelect.appendChild(opt);
-            });
+            asms.forEach(a => { const opt = document.createElement('option'); opt.value = a; opt.textContent = a; asmSelect.appendChild(opt); });
             asmSelect.value = asms.includes(currentVal) ? currentVal : 'ALL';
         }
 
         function populateTableSurveyorDropdown(region, asm, position) {
             const srvSelect = document.getElementById('tableSurveyorFilter');
             const currentVal = srvSelect.value;
-            const defaultText = translations[currentLang].optAllSurveyors;
-            srvSelect.innerHTML = `<option value="ALL">${defaultText}</option>`;
-
+            srvSelect.innerHTML = `<option value="ALL">${translations[currentLang].optAllSurveyors}</option>`;
             let subset = masterSurveyor;
             if (region && region !== 'ALL') subset = subset.filter(m => m.region === region);
             if (asm && asm !== 'ALL') subset = subset.filter(m => m.asm === asm);
             if (position && position !== 'ALL') subset = subset.filter(m => m.position.toUpperCase() === position.toUpperCase());
-
             const surveyors = [...new Set(subset.map(m => m.surveyor))].filter(s => s && s !== '-').sort();
-            surveyors.forEach(s => {
-                const st = resolveStatus(null, null, s);
-                const opt = document.createElement('option');
-                opt.value = s;
-                opt.textContent = `${s} (${st})`;
-                srvSelect.appendChild(opt);
-            });
+            surveyors.forEach(s => { const st = resolveStatus(null, null, s); const opt = document.createElement('option'); opt.value = s; opt.textContent = `${s} (${st})`; srvSelect.appendChild(opt); });
             srvSelect.value = surveyors.includes(currentVal) ? currentVal : 'ALL';
         }
 
@@ -1352,30 +1156,18 @@ if semua_data_gabungan:
             const reg = document.getElementById('tableRegionFilter').value;
             const asm = document.getElementById('tableAsmFilter').value;
             const pos = document.getElementById('tablePositionFilter').value;
-
             populateTableAsmDropdown(reg);
             populateTableSurveyorDropdown(reg, asm, pos);
             renderTableData();
         }
-
         function onTableAsmChange() {
-            const reg = document.getElementById('tableRegionFilter').value;
-            const asm = document.getElementById('tableAsmFilter').value;
-            const pos = document.getElementById('tablePositionFilter').value;
-
-            populateTableSurveyorDropdown(reg, asm, pos);
+            populateTableSurveyorDropdown(document.getElementById('tableRegionFilter').value, document.getElementById('tableAsmFilter').value, document.getElementById('tablePositionFilter').value);
             renderTableData();
         }
-
         function onTablePositionChange() {
-            const reg = document.getElementById('tableRegionFilter').value;
-            const asm = document.getElementById('tableAsmFilter').value;
-            const pos = document.getElementById('tablePositionFilter').value;
-
-            populateTableSurveyorDropdown(reg, asm, pos);
+            populateTableSurveyorDropdown(document.getElementById('tableRegionFilter').value, document.getElementById('tableAsmFilter').value, document.getElementById('tablePositionFilter').value);
             renderTableData();
         }
-
         function resetTableFilters() {
             document.getElementById('tableRegionFilter').value = 'ALL';
             document.getElementById('tableAsmFilter').value = 'ALL';
@@ -1393,32 +1185,22 @@ if semua_data_gabungan:
             const srvVal = document.getElementById('tableSurveyorFilter').value;
 
             let filteredMasters = getTableFilteredMasters(regVal, asmVal, posVal, srvVal);
-
             const roleRank = { 'ASM': 1, 'TSS': 2, 'SBD': 3, 'MSD': 4 };
             filteredMasters.sort((a, b) => {
-                let regA = a.region || '';
-                let regB = b.region || '';
-                if (regA !== regB) return regA.localeCompare(regB);
-
-                let asmA = a.asm || '';
-                let asmB = b.asm || '';
-                if (asmA !== asmB) return asmA.localeCompare(asmB);
-
-                let rA = roleRank[a.position.toUpperCase().trim()] || 99;
-                let rB = roleRank[b.position.toUpperCase().trim()] || 99;
+                if ((a.region || '') !== (b.region || '')) return (a.region || '').localeCompare(b.region || '');
+                if ((a.asm || '') !== (b.asm || '')) return (a.asm || '').localeCompare(b.asm || '');
+                const rA = roleRank[a.position.toUpperCase().trim()] || 99;
+                const rB = roleRank[b.position.toUpperCase().trim()] || 99;
                 if (rA !== rB) return rA - rB;
-
                 return (a.surveyor || '').localeCompare(b.surveyor || '');
             });
 
             let actualPkgMap = {};
             let actualCustMap = {};
-
             surveyData.forEach(item => {
-                let sid = item.surveyor_id;
-                let q = typeof item.qty === 'number' ? item.qty : parseFloat(item.qty) || 0;
+                const sid = item.surveyor_id;
+                const q = typeof item.qty === 'number' ? item.qty : parseFloat(item.qty) || 0;
                 actualPkgMap[sid] = (actualPkgMap[sid] || 0) + q;
-
                 if (!actualCustMap[sid]) actualCustMap[sid] = new Set();
                 if (item.surveyee_id) actualCustMap[sid].add(item.surveyee_id);
             });
@@ -1433,343 +1215,158 @@ if semua_data_gabungan:
             const thCustText = translations[currentLang].thCustPkg;
             const thActualTargetText = translations[currentLang].thActualVsTarget;
             const totalNatText = translations[currentLang].totalNational;
-
             const isRegionFiltered = (regVal && regVal !== 'ALL');
             const isAsmFiltered = (asmVal && asmVal !== 'ALL');
 
             if (currentSummaryMode === 'region') {
-                headRow.innerHTML = `
-                    <th>${thRegText}</th>
-                    <th style="text-align: center;"><span>${thDistText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th>
-                    <th style="text-align: center;"><span>${thCustText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th>
-                `;
-
+                headRow.innerHTML = `<th>${thRegText}</th><th style="text-align: center;"><span>${thDistText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th><th style="text-align: center;"><span>${thCustText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th>`;
                 const regionGroupMap = {};
                 filteredMasters.forEach(m => {
-                    let regName = m.region || '-';
-                    if (!regionGroupMap[regName]) {
-                        regionGroupMap[regName] = { region: regName, tgtPkg: 0, actPkg: 0, tgtCust: 0, actCustSet: new Set() };
-                    }
-                    let pos = m.position.toUpperCase().trim();
-                    let tPkg = (targetPerPerson[pos] ? targetPerPerson[pos].pkg : 0);
-                    let tCust = (targetPerPerson[pos] ? targetPerPerson[pos].cust : 0);
-                    let aPkg = actualPkgMap[m.surveyor_id] || 0;
-
-                    regionGroupMap[regName].tgtPkg += tPkg;
-                    regionGroupMap[regName].actPkg += aPkg;
-                    regionGroupMap[regName].tgtCust += tCust;
-
-                    const rowsForSid = surveyBySurveyorId[m.surveyor_id] || [];
-                    rowsForSid.forEach(d => {
-                        if (d.surveyee_id) regionGroupMap[regName].actCustSet.add(d.surveyee_id);
-                    });
+                    const regName = m.region || '-';
+                    if (!regionGroupMap[regName]) regionGroupMap[regName] = { region: regName, tgtPkg: 0, actPkg: 0, tgtCust: 0, actCustSet: new Set() };
+                    const pos = m.position.toUpperCase().trim();
+                    regionGroupMap[regName].tgtPkg += (targetPerPerson[pos] ? targetPerPerson[pos].pkg : 0);
+                    regionGroupMap[regName].actPkg += (actualPkgMap[m.surveyor_id] || 0);
+                    regionGroupMap[regName].tgtCust += (targetPerPerson[pos] ? targetPerPerson[pos].cust : 0);
+                    (surveyBySurveyorId[m.surveyor_id] || []).forEach(d => { if (d.surveyee_id) regionGroupMap[regName].actCustSet.add(d.surveyee_id); });
                 });
-
-                let regionList = Object.values(regionGroupMap);
-
-                regionList.sort((a, b) => {
-                    let pctA = a.tgtPkg > 0 ? (a.actPkg / a.tgtPkg) : 0;
-                    let pctB = b.tgtPkg > 0 ? (b.actPkg / b.tgtPkg) : 0;
-                    return pctB - pctA;
-                });
-
+                const regionList = Object.values(regionGroupMap).sort((a, b) => (b.tgtPkg > 0 ? b.actPkg / b.tgtPkg : 0) - (a.tgtPkg > 0 ? a.actPkg / a.tgtPkg : 0));
                 if (!isRegionFiltered && !isAsmFiltered) {
-                    let natTgtPkg = 0, natActPkg = 0, natTgtCust = 0;
-                    let natActCustSet = new Set();
-                    regionList.forEach(g => {
-                        natTgtPkg += g.tgtPkg;
-                        natActPkg += g.actPkg;
-                        natTgtCust += g.tgtCust;
-                        g.actCustSet.forEach(cid => natActCustSet.add(cid));
-                    });
-
-                    let natPctPkg = natTgtPkg > 0 ? ((natActPkg / natTgtPkg) * 100).toFixed(1) : "0.0";
-                    let natActCustCount = natActCustSet.size;
-                    let natPctCust = natTgtCust > 0 ? ((natActCustCount / natTgtCust) * 100).toFixed(1) : "0.0";
-
+                    let natTgtPkg = 0, natActPkg = 0, natTgtCust = 0, natActCustSet = new Set();
+                    regionList.forEach(g => { natTgtPkg += g.tgtPkg; natActPkg += g.actPkg; natTgtCust += g.tgtCust; g.actCustSet.forEach(cid => natActCustSet.add(cid)); });
+                    const natPctPkg = natTgtPkg > 0 ? ((natActPkg / natTgtPkg) * 100).toFixed(1) : "0.0";
+                    const natActCustCount = natActCustSet.size;
+                    const natPctCust = natTgtCust > 0 ? ((natActCustCount / natTgtCust) * 100).toFixed(1) : "0.0";
                     const trTotal = document.createElement('tr');
                     trTotal.className = 'total-row';
-                    trTotal.innerHTML = `
-                        <td>⭐ <b>${totalNatText}</b></td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(natActPkg)}</b> / ${fmtNum(natTgtPkg)} <br>
-                            <small style="color: ${natActPkg >= natTgtPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctPkg}%)</small>
-                        </td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(natActCustCount)}</b> / ${fmtNum(natTgtCust)} <br>
-                            <small style="color: ${natActCustCount >= natTgtCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctCust}%)</small>
-                        </td>
-                    `;
+                    trTotal.innerHTML = `<td>⭐ <b>${totalNatText}</b></td><td style="text-align: center;"><b>${fmtNum(natActPkg)}</b> / ${fmtNum(natTgtPkg)} <br><small style="color: ${natActPkg >= natTgtPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctPkg}%)</small></td><td style="text-align: center;"><b>${fmtNum(natActCustCount)}</b> / ${fmtNum(natTgtCust)} <br><small style="color: ${natActCustCount >= natTgtCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctCust}%)</small></td>`;
                     summaryTbody.appendChild(trTotal);
                 }
-
                 const regFrag = document.createDocumentFragment();
                 regionList.forEach(group => {
-                    let aCust = group.actCustSet.size;
-                    let pPkg = group.tgtPkg > 0 ? ((group.actPkg / group.tgtPkg) * 100).toFixed(1) : "0.0";
-                    let pCust = group.tgtCust > 0 ? ((aCust / group.tgtCust) * 100).toFixed(1) : "0.0";
-
+                    const aCust = group.actCustSet.size;
+                    const pPkg = group.tgtPkg > 0 ? ((group.actPkg / group.tgtPkg) * 100).toFixed(1) : "0.0";
+                    const pCust = group.tgtCust > 0 ? ((aCust / group.tgtCust) * 100).toFixed(1) : "0.0";
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `
-                        <td><b>${group.region}</b></td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(group.actPkg)}</b> / ${fmtNum(group.tgtPkg)} <br>
-                            <small style="color: ${group.actPkg >= group.tgtPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${pPkg}%)</small>
-                        </td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(aCust)}</b> / ${fmtNum(group.tgtCust)} <br>
-                            <small style="color: ${aCust >= group.tgtCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${pCust}%)</small>
-                        </td>
-                    `;
+                    tr.innerHTML = `<td><b>${group.region}</b></td><td style="text-align: center;"><b>${fmtNum(group.actPkg)}</b> / ${fmtNum(group.tgtPkg)} <br><small style="color: ${group.actPkg >= group.tgtPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${pPkg}%)</small></td><td style="text-align: center;"><b>${fmtNum(aCust)}</b> / ${fmtNum(group.tgtCust)} <br><small style="color: ${aCust >= group.tgtCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${pCust}%)</small></td>`;
                     regFrag.appendChild(tr);
                 });
                 summaryTbody.appendChild(regFrag);
-
-                if (regionList.length === 0) {
-                    summaryTbody.innerHTML = `<tr><td colspan="3" style="text-align: center; color: #64748b; font-style: italic;">Tidak ada data Region yang sesuai filter.</td></tr>`;
-                }
-
+                if (regionList.length === 0) summaryTbody.innerHTML = `<tr><td colspan="3" style="text-align: center; color: #64748b; font-style: italic;">Tidak ada data Region yang sesuai filter.</td></tr>`;
             } else {
-                headRow.innerHTML = `
-                    <th>${thRegText}</th>
-                    <th>${thAsmText}</th>
-                    <th style="text-align: center;"><span>${thDistText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th>
-                    <th style="text-align: center;"><span>${thCustText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th>
-                `;
-
+                headRow.innerHTML = `<th>${thRegText}</th><th>${thAsmText}</th><th style="text-align: center;"><span>${thDistText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th><th style="text-align: center;"><span>${thCustText}</span><br><small style="font-weight: normal; color: #64748b;">${thActualTargetText}</small></th>`;
                 const asmGroupMap = {};
                 filteredMasters.forEach(m => {
-                    let asmName = m.asm || '-';
-                    let regName = m.region || '-';
-                    let asmKey = `${regName}___${asmName}`;
-                    
-                    if (!asmGroupMap[asmKey]) {
-                        asmGroupMap[asmKey] = { region: regName, asm: asmName, tgtPkg: 0, actPkg: 0, tgtCust: 0, actCustSet: new Set() };
-                    }
-                    let pos = m.position.toUpperCase().trim();
-                    let tPkg = (targetPerPerson[pos] ? targetPerPerson[pos].pkg : 0);
-                    let tCust = (targetPerPerson[pos] ? targetPerPerson[pos].cust : 0);
-                    let aPkg = actualPkgMap[m.surveyor_id] || 0;
-
-                    asmGroupMap[asmKey].tgtPkg += tPkg;
-                    asmGroupMap[asmKey].actPkg += aPkg;
-                    asmGroupMap[asmKey].tgtCust += tCust;
-
-                    const rowsForSid = surveyBySurveyorId[m.surveyor_id] || [];
-                    rowsForSid.forEach(d => {
-                        if (d.surveyee_id) asmGroupMap[asmKey].actCustSet.add(d.surveyee_id);
-                    });
+                    const asmName = m.asm || '-', regName = m.region || '-', asmKey = `${regName}___${asmName}`;
+                    if (!asmGroupMap[asmKey]) asmGroupMap[asmKey] = { region: regName, asm: asmName, tgtPkg: 0, actPkg: 0, tgtCust: 0, actCustSet: new Set() };
+                    const pos = m.position.toUpperCase().trim();
+                    asmGroupMap[asmKey].tgtPkg += (targetPerPerson[pos] ? targetPerPerson[pos].pkg : 0);
+                    asmGroupMap[asmKey].actPkg += (actualPkgMap[m.surveyor_id] || 0);
+                    asmGroupMap[asmKey].tgtCust += (targetPerPerson[pos] ? targetPerPerson[pos].cust : 0);
+                    (surveyBySurveyorId[m.surveyor_id] || []).forEach(d => { if (d.surveyee_id) asmGroupMap[asmKey].actCustSet.add(d.surveyee_id); });
                 });
-
-                let asmList = Object.values(asmGroupMap);
-
-                asmList.sort((a, b) => {
-                    let pctA = a.tgtPkg > 0 ? (a.actPkg / a.tgtPkg) : 0;
-                    let pctB = b.tgtPkg > 0 ? (b.actPkg / b.tgtPkg) : 0;
-                    return pctB - pctA;
-                });
-
+                const asmList = Object.values(asmGroupMap).sort((a, b) => (b.tgtPkg > 0 ? b.actPkg / b.tgtPkg : 0) - (a.tgtPkg > 0 ? a.actPkg / a.tgtPkg : 0));
                 if (!isRegionFiltered && !isAsmFiltered) {
-                    let natTgtPkgAsm = 0, natActPkgAsm = 0, natTgtCustAsm = 0;
-                    let natActCustSetAsm = new Set();
-                    asmList.forEach(g => {
-                        natTgtPkgAsm += g.tgtPkg;
-                        natActPkgAsm += g.actPkg;
-                        natTgtCustAsm += g.tgtCust;
-                        g.actCustSet.forEach(cid => natActCustSetAsm.add(cid));
-                    });
-
-                    let natPctPkgAsm = natTgtPkgAsm > 0 ? ((natActPkgAsm / natTgtPkgAsm) * 100).toFixed(1) : "0.0";
-                    let natActCustCountAsm = natActCustSetAsm.size;
-                    let natPctCustAsm = natTgtCustAsm > 0 ? ((natActCustCountAsm / natTgtCustAsm) * 100).toFixed(1) : "0.0";
-
+                    let natTgtPkgAsm = 0, natActPkgAsm = 0, natTgtCustAsm = 0, natActCustSetAsm = new Set();
+                    asmList.forEach(g => { natTgtPkgAsm += g.tgtPkg; natActPkgAsm += g.actPkg; natTgtCustAsm += g.tgtCust; g.actCustSet.forEach(cid => natActCustSetAsm.add(cid)); });
+                    const natPctPkgAsm = natTgtPkgAsm > 0 ? ((natActPkgAsm / natTgtPkgAsm) * 100).toFixed(1) : "0.0";
+                    const natActCustCountAsm = natActCustSetAsm.size;
+                    const natPctCustAsm = natTgtCustAsm > 0 ? ((natActCustCountAsm / natTgtCustAsm) * 100).toFixed(1) : "0.0";
                     const trTotalAsm = document.createElement('tr');
                     trTotalAsm.className = 'total-row';
-                    trTotalAsm.innerHTML = `
-                        <td>⭐ <b>${totalNatText}</b></td>
-                        <td>-</td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(natActPkgAsm)}</b> / ${fmtNum(natTgtPkgAsm)} <br>
-                            <small style="color: ${natActPkgAsm >= natTgtPkgAsm ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctPkgAsm}%)</small>
-                        </td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(natActCustCountAsm)}</b> / ${fmtNum(natTgtCustAsm)} <br>
-                            <small style="color: ${natActCustCountAsm >= natTgtCustAsm ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctCustAsm}%)</small>
-                        </td>
-                    `;
+                    trTotalAsm.innerHTML = `<td>⭐ <b>${totalNatText}</b></td><td>-</td><td style="text-align: center;"><b>${fmtNum(natActPkgAsm)}</b> / ${fmtNum(natTgtPkgAsm)} <br><small style="color: ${natActPkgAsm >= natTgtPkgAsm ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctPkgAsm}%)</small></td><td style="text-align: center;"><b>${fmtNum(natActCustCountAsm)}</b> / ${fmtNum(natTgtCustAsm)} <br><small style="color: ${natActCustCountAsm >= natTgtCustAsm ? '#059669' : '#dc2626'}; font-weight: 600;">(${natPctCustAsm}%)</small></td>`;
                     summaryTbody.appendChild(trTotalAsm);
                 }
-
                 const asmFrag = document.createDocumentFragment();
                 asmList.forEach(group => {
-                    let aCust = group.actCustSet.size;
-                    let pPkg = group.tgtPkg > 0 ? ((group.actPkg / group.tgtPkg) * 100).toFixed(1) : "0.0";
-                    let pCust = group.tgtCust > 0 ? ((aCust / group.tgtCust) * 100).toFixed(1) : "0.0";
-
+                    const aCust = group.actCustSet.size;
+                    const pPkg = group.tgtPkg > 0 ? ((group.actPkg / group.tgtPkg) * 100).toFixed(1) : "0.0";
+                    const pCust = group.tgtCust > 0 ? ((aCust / group.tgtCust) * 100).toFixed(1) : "0.0";
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `
-                        <td><b>${group.region}</b></td>
-                        <td><b>${group.asm}</b></td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(group.actPkg)}</b> / ${fmtNum(group.tgtPkg)} <br>
-                            <small style="color: ${group.actPkg >= group.tgtPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${pPkg}%)</small>
-                        </td>
-                        <td style="text-align: center;">
-                            <b>${fmtNum(aCust)}</b> / ${fmtNum(group.tgtCust)} <br>
-                            <small style="color: ${aCust >= group.tgtCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${pCust}%)</small>
-                        </td>
-                    `;
+                    tr.innerHTML = `<td><b>${group.region}</b></td><td><b>${group.asm}</b></td><td style="text-align: center;"><b>${fmtNum(group.actPkg)}</b> / ${fmtNum(group.tgtPkg)} <br><small style="color: ${group.actPkg >= group.tgtPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${pPkg}%)</small></td><td style="text-align: center;"><b>${fmtNum(aCust)}</b> / ${fmtNum(group.tgtCust)} <br><small style="color: ${aCust >= group.tgtCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${pCust}%)</small></td>`;
                     asmFrag.appendChild(tr);
                 });
                 summaryTbody.appendChild(asmFrag);
-
-                if (asmList.length === 0) {
-                    summaryTbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: #64748b; font-style: italic;">Tidak ada data ASM yang sesuai filter.</td></tr>`;
-                }
+                if (asmList.length === 0) summaryTbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: #64748b; font-style: italic;">Tidak ada data ASM yang sesuai filter.</td></tr>`;
             }
 
             const tbody = document.getElementById('summaryTableBody');
             tbody.innerHTML = '';
-
-            let totalTgtPkg = 0;
-            let totalActPkg = 0;
-            let totalTgtCust = 0;
-            let totalActCustSet = new Set();
+            let totalTgtPkg = 0, totalActPkg = 0, totalTgtCust = 0, totalActCustSet = new Set();
             const detailFrag = document.createDocumentFragment();
 
             filteredMasters.forEach(m => {
-                let pos = m.position.toUpperCase().trim();
-                let st = resolveStatus(m.status, m.surveyor_id, m.surveyor);
-                let tPkg = (targetPerPerson[pos] ? targetPerPerson[pos].pkg : 0);
-                let tCust = (targetPerPerson[pos] ? targetPerPerson[pos].cust : 0);
-
-                let aPkg = actualPkgMap[m.surveyor_id] || 0;
-                let aCustSet = actualCustMap[m.surveyor_id] || new Set();
-                let aCust = aCustSet.size;
-
-                totalTgtPkg += tPkg;
-                totalActPkg += aPkg;
-                totalTgtCust += tCust;
-                
+                const pos = m.position.toUpperCase().trim();
+                const st = resolveStatus(m.status, m.surveyor_id, m.surveyor);
+                const tPkg = (targetPerPerson[pos] ? targetPerPerson[pos].pkg : 0);
+                const tCust = (targetPerPerson[pos] ? targetPerPerson[pos].cust : 0);
+                const aPkg = actualPkgMap[m.surveyor_id] || 0;
+                const aCustSet = actualCustMap[m.surveyor_id] || new Set();
+                const aCust = aCustSet.size;
+                totalTgtPkg += tPkg; totalActPkg += aPkg; totalTgtCust += tCust;
                 aCustSet.forEach(cid => totalActCustSet.add(cid));
-
-                let pPkg = tPkg > 0 ? ((aPkg / tPkg) * 100).toFixed(1) : "0.0";
-                let pCust = tCust > 0 ? ((aCust / tCust) * 100).toFixed(1) : "0.0";
-
+                const pPkg = tPkg > 0 ? ((aPkg / tPkg) * 100).toFixed(1) : "0.0";
+                const pCust = tCust > 0 ? ((aCust / tCust) * 100).toFixed(1) : "0.0";
                 let badgeClass = 'badge-sbd';
                 if (pos === 'MSD') badgeClass = 'badge-msd';
                 else if (pos === 'ASM') badgeClass = 'badge-asm';
                 else if (pos === 'TSS') badgeClass = 'badge-tss';
-
                 const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td>${m.region}</td>
-                    <td>${m.asm}</td>
-                    <td><span class="badge ${badgeClass}">${m.position}</span></td>
-                    <td>${renderSurveyorLabelHtml(m.surveyor, m.position, st)}</td>
-                    <td style="text-align: center;">
-                        <b>${fmtNum(aPkg)}</b> / ${fmtNum(tPkg)} <br>
-                        <small style="color: ${aPkg >= tPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${pPkg}%)</small>
-                    </td>
-                    <td style="text-align: center;">
-                        <b>${fmtNum(aCust)}</b> / ${fmtNum(tCust)} <br>
-                        <small style="color: ${aCust >= tCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${pCust}%)</small>
-                    </td>
-                `;
+                tr.innerHTML = `<td>${m.region}</td><td>${m.asm}</td><td><span class="badge ${badgeClass}">${m.position}</span></td><td>${renderSurveyorLabelHtml(m.surveyor, m.position, st)}</td><td style="text-align: center;"><b>${fmtNum(aPkg)}</b> / ${fmtNum(tPkg)} <br><small style="color: ${aPkg >= tPkg ? '#059669' : '#dc2626'}; font-weight: 600;">(${pPkg}%)</small></td><td style="text-align: center;"><b>${fmtNum(aCust)}</b> / ${fmtNum(tCust)} <br><small style="color: ${aCust >= tCust ? '#059669' : '#dc2626'}; font-weight: 600;">(${pCust}%)</small></td>`;
                 detailFrag.appendChild(tr);
             });
             tbody.appendChild(detailFrag);
 
-            let pctPkgOverall = totalTgtPkg > 0 ? ((totalActPkg / totalTgtPkg) * 100).toFixed(1) : "0.0";
-            let actualCustCount = totalActCustSet.size;
-            let pctCustOverall = totalTgtCust > 0 ? ((actualCustCount / totalTgtCust) * 100).toFixed(1) : "0.0";
-
+            const pctPkgOverall = totalTgtPkg > 0 ? ((totalActPkg / totalTgtPkg) * 100).toFixed(1) : "0.0";
+            const actualCustCount = totalActCustSet.size;
+            const pctCustOverall = totalTgtCust > 0 ? ((actualCustCount / totalTgtCust) * 100).toFixed(1) : "0.0";
             document.getElementById('sumTargetPkg').innerText = fmtNum(totalTgtPkg);
             document.getElementById('sumActualPkg').innerHTML = `${fmtNum(totalActPkg)} <small id="sumPkgPct" style="font-size:12px; font-weight:normal; color:#b91c1c;">(${pctPkgOverall}% vs Target)</small>`;
             document.getElementById('sumTargetCust').innerText = fmtNum(totalTgtCust);
             document.getElementById('sumActualCust').innerHTML = `${fmtNum(actualCustCount)} <small id="sumCustPct" style="font-size:12px; font-weight:normal; color:#1e40af;">(${pctCustOverall}% vs Target)</small>`;
         }
 
-        // --- MAP VIEW ---
         function initMapFilters() {
             const regSelect = document.getElementById('mapRegionFilter');
             const regions = [...new Set(surveyData.map(item => item.region))].sort();
-            const defaultRegText = translations[currentLang].optAllRegions;
-            regSelect.innerHTML = `<option value="ALL">${defaultRegText}</option>`;
-            regions.forEach(r => {
-                if(r && r !== '-') {
-                    const opt = document.createElement('option');
-                    opt.value = r; opt.textContent = r;
-                    regSelect.appendChild(opt);
-                }
-            });
+            regSelect.innerHTML = `<option value="ALL">${translations[currentLang].optAllRegions}</option>`;
+            regions.forEach(r => { if (r && r !== '-') { const opt = document.createElement('option'); opt.value = r; opt.textContent = r; regSelect.appendChild(opt); } });
             populateMapAsmDropdown(surveyData);
             populateMapSurveyorDropdown(surveyData);
             populateMapOutletDropdown(surveyData);
         }
-
         function populateMapAsmDropdown(dataList) {
             const select = document.getElementById('mapAsmFilter');
             const currentVal = select.value;
-            const defaultText = translations[currentLang].optAllAsms;
-            select.innerHTML = `<option value="ALL">${defaultText}</option>`;
+            select.innerHTML = `<option value="ALL">${translations[currentLang].optAllAsms}</option>`;
             const asms = [...new Set(dataList.map(item => item.asm))].sort();
-            asms.forEach(a => {
-                if(a && a !== '-') {
-                    const opt = document.createElement('option');
-                    opt.value = a; opt.textContent = a;
-                    select.appendChild(opt);
-                }
-            });
+            asms.forEach(a => { if (a && a !== '-') { const opt = document.createElement('option'); opt.value = a; opt.textContent = a; select.appendChild(opt); } });
             select.value = asms.includes(currentVal) ? currentVal : 'ALL';
         }
-
         function populateMapSurveyorDropdown(dataList) {
             const select = document.getElementById('mapSurveyorFilter');
             const currentVal = select.value;
-            const defaultText = translations[currentLang].optAllSurveyors;
-            select.innerHTML = `<option value="ALL">${defaultText}</option>`;
+            select.innerHTML = `<option value="ALL">${translations[currentLang].optAllSurveyors}</option>`;
             const surveyors = [...new Set(dataList.map(item => item.surveyor))].sort();
-            surveyors.forEach(s => {
-                if(s && s !== '-') {
-                    const st = resolveStatus(null, null, s);
-                    const opt = document.createElement('option');
-                    opt.value = s;
-                    opt.textContent = `${s} (${st})`;
-                    select.appendChild(opt);
-                }
-            });
+            surveyors.forEach(s => { if (s && s !== '-') { const st = resolveStatus(null, null, s); const opt = document.createElement('option'); opt.value = s; opt.textContent = `${s} (${st})`; select.appendChild(opt); } });
             select.value = surveyors.includes(currentVal) ? currentVal : 'ALL';
-
             const palette = ['#2563eb', '#dc2626', '#059669', '#d97706', '#7c3aed', '#db2777', '#0891b2', '#4f46e5', '#ca8a04', '#65a30d'];
             surveyors.forEach((s, idx) => { surveyorColorMap[s] = palette[idx % palette.length]; });
         }
-
         function populateMapOutletDropdown(dataList) {
             const select = document.getElementById('mapOutletFilter');
             const currentVal = select.value;
-            const defaultText = translations[currentLang].optAllOutlets;
-            select.innerHTML = `<option value="ALL">${defaultText}</option>`;
+            select.innerHTML = `<option value="ALL">${translations[currentLang].optAllOutlets}</option>`;
             const outlets = [...new Set(dataList.map(item => item.surveyee))].sort();
-            outlets.forEach(o => {
-                if(o && o !== '-') {
-                    const opt = document.createElement('option');
-                    opt.value = o; opt.textContent = o;
-                    select.appendChild(opt);
-                }
-            });
+            outlets.forEach(o => { if (o && o !== '-') { const opt = document.createElement('option'); opt.value = o; opt.textContent = o; select.appendChild(opt); } });
             select.value = outlets.includes(currentVal) ? currentVal : 'ALL';
         }
-
         function initMap() {
-            // preferCanvas: true menggambar semua marker di satu layer canvas agar tetap 100% muncul tanpa berat DOM
             map = L.map('map', { center: [-2.5489, 118.0149], zoom: 5, tap: true, preferCanvas: true });
-            const osmStandard = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' });
-            osmStandard.addTo(map);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map);
             markersLayer = L.layerGroup().addTo(map);
             initMapFilters();
         }
-
         function getMapFilteredSubset(region, asm, surveyor) {
             let subset = surveyData;
             if (region && region !== 'ALL') subset = subset.filter(item => item.region === region);
@@ -1777,67 +1374,49 @@ if semua_data_gabungan:
             if (surveyor && surveyor !== 'ALL') subset = subset.filter(item => item.surveyor === surveyor);
             return subset;
         }
-
         function onMapRegionChange() {
             const reg = document.getElementById('mapRegionFilter').value;
             const asm = document.getElementById('mapAsmFilter').value;
             const srv = document.getElementById('mapSurveyorFilter').value;
-
             populateMapAsmDropdown(getMapFilteredSubset(reg, 'ALL', 'ALL'));
             populateMapSurveyorDropdown(getMapFilteredSubset(reg, asm, 'ALL'));
             populateMapOutletDropdown(getMapFilteredSubset(reg, asm, srv));
-
             renderMapDashboard(reg, document.getElementById('mapAsmFilter').value, document.getElementById('mapSurveyorFilter').value, 'ALL');
         }
-
         function onMapAsmChange() {
             const reg = document.getElementById('mapRegionFilter').value;
             const asm = document.getElementById('mapAsmFilter').value;
             const srv = document.getElementById('mapSurveyorFilter').value;
-
             populateMapSurveyorDropdown(getMapFilteredSubset(reg, asm, 'ALL'));
             populateMapOutletDropdown(getMapFilteredSubset(reg, asm, srv));
-
             renderMapDashboard(reg, asm, document.getElementById('mapSurveyorFilter').value, 'ALL');
         }
-
         function onMapSurveyorChange() {
             const reg = document.getElementById('mapRegionFilter').value;
             const asm = document.getElementById('mapAsmFilter').value;
             const srv = document.getElementById('mapSurveyorFilter').value;
-
             populateMapOutletDropdown(getMapFilteredSubset(reg, asm, srv));
             renderMapDashboard(reg, asm, srv, 'ALL');
         }
-
         function onMapOutletChange() {
-            renderMapDashboard(
-                document.getElementById('mapRegionFilter').value,
-                document.getElementById('mapAsmFilter').value,
-                document.getElementById('mapSurveyorFilter').value,
-                document.getElementById('mapOutletFilter').value
-            );
+            renderMapDashboard(document.getElementById('mapRegionFilter').value, document.getElementById('mapAsmFilter').value, document.getElementById('mapSurveyorFilter').value, document.getElementById('mapOutletFilter').value);
         }
-
         function resetMapFilters() {
             document.getElementById('mapRegionFilter').value = 'ALL';
             document.getElementById('mapAsmFilter').value = 'ALL';
             document.getElementById('mapSurveyorFilter').value = 'ALL';
             document.getElementById('mapOutletFilter').value = 'ALL';
-
             populateMapAsmDropdown(surveyData);
             populateMapSurveyorDropdown(surveyData);
             populateMapOutletDropdown(surveyData);
             renderMapDashboard('ALL', 'ALL', 'ALL', 'ALL');
         }
-
         function setMapLoadingProgress(processed, total) {
             const overlay = document.getElementById('mapLoadingOverlay');
             const bar = document.getElementById('mapLoadingBar');
             const detail = document.getElementById('mapLoadingDetail');
             const pctEl = document.getElementById('mapLoadingPct');
             const titleEl = document.getElementById('mapLoadingTitle');
-
             if (!overlay) return;
             titleEl.textContent = translations[currentLang].loadingPointsTitle;
             const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 100;
@@ -1846,7 +1425,6 @@ if semua_data_gabungan:
             pctEl.textContent = `${pct}%`;
             overlay.classList.add('active');
         }
-
         function hideMapLoadingOverlay() {
             const overlay = document.getElementById('mapLoadingOverlay');
             if (overlay) overlay.classList.remove('active');
@@ -1857,50 +1435,39 @@ if semua_data_gabungan:
             const listContainer = document.getElementById('outletListContainer');
             listContainer.innerHTML = '';
             markersLayer.clearLayers();
-            
+
             let filteredData = surveyData;
             if (reg !== 'ALL') filteredData = filteredData.filter(item => item.region === reg);
             if (asm !== 'ALL') filteredData = filteredData.filter(item => item.asm === asm);
             if (srv !== 'ALL') filteredData = filteredData.filter(item => item.surveyor === srv);
             if (out !== 'ALL') filteredData = filteredData.filter(item => item.surveyee === out);
-            
-            document.getElementById('mapTotalStat').innerText = filteredData.length;
 
-            // Seluruh titik koordinat valid tetap ditampilkan 100%
+            document.getElementById('mapTotalStat').innerText = filteredData.length;
             const validPoints = filteredData.filter(item => item.lat !== null && item.lon !== null);
             const totalPoints = validPoints.length;
-
             if (totalPoints === 0) {
                 hideMapLoadingOverlay();
                 setTimeout(() => { if (map) map.invalidateSize(); }, 100);
                 return;
             }
-
             setMapLoadingProgress(0, totalPoints);
-
-            const bounds = [];
-            const chunkSize = 200;
+            const bounds = [], chunkSize = 200;
             let idx = 0;
 
             function processNextChunk() {
                 if (currentToken !== mapRenderToken) return;
-
                 const end = Math.min(idx + chunkSize, totalPoints);
                 const listFrag = document.createDocumentFragment();
                 const batchMarkers = [];
-
                 for (; idx < end; idx++) {
                     const item = validPoints[idx];
                     bounds.push([item.lat, item.lon]);
                     const st = resolveStatus(item.status, item.surveyor_id, item.surveyor);
-
                     const itemDiv = document.createElement('div');
                     itemDiv.className = 'outlet-item';
                     itemDiv.innerHTML = `<div class="outlet-name">${item.surveyee}</div><div class="outlet-info"><span>ID: ${item.surveyee_id}</span><span style="color: #2563eb; font-weight: 600;">Qty: ${fmtNum(item.qty)}</span></div><div style="font-size: 10px; color: #64748b; margin-top: 2px;">${renderSurveyorLabelHtml(item.surveyor, item.position, st)}</div><div style="font-size: 10px; color: #94a3b8; margin-top: 2px;">📍 ${item.lat}, ${item.lon}</div>`;
-                    
                     const marker = buildLeafletMarker(item);
                     batchMarkers.push(marker);
-
                     itemDiv.onclick = function() {
                         document.querySelectorAll('.outlet-item').forEach(el => el.classList.remove('active'));
                         itemDiv.classList.add('active');
@@ -1909,40 +1476,21 @@ if semua_data_gabungan:
                     };
                     listFrag.appendChild(itemDiv);
                 }
-
                 listContainer.appendChild(listFrag);
                 batchMarkers.forEach(m => markersLayer.addLayer(m));
                 setMapLoadingProgress(idx, totalPoints);
-
-                if (idx < totalPoints) {
-                    requestAnimationFrame(processNextChunk);
-                } else {
-                    if (bounds.length > 0 && currentToken === mapRenderToken) {
-                        map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
-                    }
-                    setTimeout(() => {
-                        if (currentToken !== mapRenderToken) return;
-                        if (map) map.invalidateSize();
-                        hideMapLoadingOverlay();
-                    }, 80);
+                if (idx < totalPoints) requestAnimationFrame(processNextChunk);
+                else {
+                    if (bounds.length > 0 && currentToken === mapRenderToken) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
+                    setTimeout(() => { if (currentToken !== mapRenderToken) return; if (map) map.invalidateSize(); hideMapLoadingOverlay(); }, 80);
                 }
             }
-
             requestAnimationFrame(processNextChunk);
         }
 
         function buildLeafletMarker(item) {
             const color = surveyorColorMap[item.surveyor] || '#2563eb';
-            const marker = L.circleMarker([item.lat, item.lon], {
-                radius: 6,
-                fillColor: color,
-                color: '#ffffff',
-                weight: 2,
-                opacity: 1,
-                fillOpacity: 0.9
-            });
-
-            // Isi popup dirakit saat marker diklik agar render awal seluruh titik tetap ringan
+            const marker = L.circleMarker([item.lat, item.lon], { radius: 6, fillColor: color, color: '#ffffff', weight: 2, opacity: 1, fillOpacity: 0.9 });
             marker.on('click', function() {
                 if (!marker.getPopup()) {
                     const st = resolveStatus(item.status, item.surveyor_id, item.surveyor);
@@ -1951,9 +1499,13 @@ if semua_data_gabungan:
 
                     let fotoHtml = '';
                     if (item.foto_list && item.foto_list.length > 0) {
-                        fotoHtml = '<div style="margin-top: 6px; text-align: center; max-height: 200px; overflow-y: auto;">';
+                        fotoHtml = '<div style="margin-top: 6px; text-align: center; max-height: 220px; overflow-y: auto;">';
                         item.foto_list.forEach((fPath, idx) => {
-                            fotoHtml += `<div style="margin-bottom: 4px;"><a href="${fPath}" target="_blank"><img src="${fPath}" style="max-width: 100%; width: 200px; height: auto; border-radius: 4px; border: 1px solid #cbd5e1;"></a><small style="display:block; font-size:9px; color:#64748b;">${t.mapPopupPhotoLabel} ${idx+1}</small></div>`;
+                            if (fPath.includes('/folders/')) {
+                                fotoHtml += `<div style="margin-bottom: 4px;"><a href="${fPath}" target="_blank" style="display: inline-block; padding: 5px 10px; background: #0f766e; color: white; text-decoration: none; border-radius: 4px; font-size: 11px; font-weight: 600;">${t.mapPopupGdriveBtn}</a></div>`;
+                            } else {
+                                fotoHtml += `<div style="margin-bottom: 4px;"><a href="${fPath}" target="_blank"><img src="${fPath}" referrerpolicy="no-referrer" style="max-width: 100%; width: 200px; height: auto; border-radius: 4px; border: 1px solid #cbd5e1;"></a><small style="display:block; font-size:9px; color:#64748b;">${t.mapPopupPhotoLabel} ${idx+1}</small></div>`;
+                            }
                         });
                         fotoHtml += '</div>';
                     } else {
@@ -1966,7 +1518,6 @@ if semua_data_gabungan:
                 }
                 marker.openPopup();
             });
-
             return marker;
         }
 
@@ -1975,7 +1526,6 @@ if semua_data_gabungan:
             const asmVal = document.getElementById('tableAsmFilter').value;
             const posVal = document.getElementById('tablePositionFilter').value;
             const srvVal = document.getElementById('tableSurveyorFilter').value;
-
             let filteredMasters = masterSurveyor.filter(m => {
                 if (regVal && regVal !== 'ALL' && m.region !== regVal) return false;
                 if (asmVal && asmVal !== 'ALL' && m.asm !== asmVal) return false;
@@ -1983,10 +1533,8 @@ if semua_data_gabungan:
                 if (srvVal && srvVal !== 'ALL' && m.surveyor !== srvVal) return false;
                 return true;
             });
-
             const filteredSurveyorIds = new Set(filteredMasters.map(m => m.surveyor_id));
             let exportData = surveyData.filter(item => filteredSurveyorIds.has(item.surveyor_id));
-
             let rowsToExport = exportData.map(item => {
                 let mInfo = masterSurveyor.find(m => m.surveyor_id === item.surveyor_id) || {};
                 let st = resolveStatus(mInfo.status || item.status, item.surveyor_id, item.surveyor);
@@ -2006,32 +1554,19 @@ if semua_data_gabungan:
                     "Foto List": item.foto_list ? item.foto_list.join(", ") : "-"
                 };
             });
-
             if (rowsToExport.length === 0) {
                 alert(currentLang === 'en' ? "No data matches the selected filters." : "Tidak ada data yang sesuai dengan filter yang dipilih.");
                 return;
             }
-
             let now = new Date();
-            let yyyy = now.getFullYear();
-            let mm = String(now.getMonth() + 1).padStart(2, '0');
-            let dd = String(now.getDate()).padStart(2, '0');
-            let hh = String(now.getHours()).padStart(2, '0');
-            let min = String(now.getMinutes()).padStart(2, '0');
-            let ss = String(now.getSeconds()).padStart(2, '0');
-            let timestampStr = `${yyyy}${mm}${dd}_${hh}${min}${ss}`;
-
+            let timestampStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
             let regionPart = (regVal && regVal !== 'ALL') ? regVal : (currentLang === 'en' ? 'National' : 'Nasional');
             let asmPart = (asmVal && asmVal !== 'ALL') ? asmVal : (currentLang === 'en' ? 'AllASM' : 'SemuaASM');
             let srvPart = (srvVal && srvVal !== 'ALL') ? srvVal : (currentLang === 'en' ? 'AllSurveyor' : 'SemuaSurveyor');
-
-            let filename = `${regionPart} - ${asmPart} - ${srvPart} - ${timestampStr}.xlsx`;
-
             const worksheet = XLSX.utils.json_to_sheet(rowsToExport);
             const workbook = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(workbook, worksheet, "Filtered Report");
-
-            XLSX.writeFile(workbook, filename);
+            XLSX.writeFile(workbook, `${regionPart} - ${asmPart} - ${srvPart} - ${timestampStr}.xlsx`);
         }
 
         window.onload = function() {
@@ -2050,7 +1585,6 @@ if semua_data_gabungan:
 </html>
 """
 
-        # Inject Logos & Payload into HTML Template
         logo_50_tag = f'<img src="data:image/png;base64,{logo_50_base64}" alt="Sildenafil 50 mg" />' if logo_50_base64 else ''
         logo_100_tag = f'<img src="data:image/png;base64,{logo_100_base64}" alt="Sildenafil 100 mg" />' if logo_100_base64 else ''
 
@@ -2074,7 +1608,7 @@ if semua_data_gabungan:
         print(f"10. File Log Detail disimpan di               : '{FILE_LOG}'")
         print(f"11. File Peta HTML (Visualisasi Titik)        : '{FILE_HTML_PETA}'")
         
-        # --- AUTO-PUSH KE GITHUB ---
+        # --- AUTO-PUSH KE GITHUB (TANPA FOLDER image/) ---
         print("\n-> Sedang melakukan Auto-Sync & Push ke GitHub...")
         git_path = shutil.which("git")
         if git_path is None:
@@ -2093,21 +1627,27 @@ if semua_data_gabungan:
                 if os.path.exists(gitignore_path):
                     with open(gitignore_path, "r", encoding="utf-8") as gf:
                         ignore_content = gf.read()
-                if "source/" not in ignore_content:
+                extra_ignores = ["source/", "image/", "log_proses_survey.xlsx"]
+                lines_to_add = [item for item in extra_ignores if item not in ignore_content]
+                if lines_to_add:
                     with open(gitignore_path, "a", encoding="utf-8") as gf:
-                        gf.write("\nsource/\n")
+                        gf.write("\n" + "\n".join(lines_to_add) + "\n")
+
+                # Keluarkan folder image/ dari tracking Git (file lokal di komputer tetap aman)
+                subprocess.run([git_path, "rm", "-r", "--cached", "--ignore-unmatch", "image"],
+                               cwd=BASE_DIR, check=False, timeout=300, stdin=subprocess.DEVNULL)
 
                 run_git(["config", "gc.auto", "0"], 30)
-                run_git(["add", "."], 900)
+                run_git(["add", "."], 300)
 
                 ada_perubahan = subprocess.run(
-                    [git_path, "diff", "--cached", "--quiet"], cwd=BASE_DIR, timeout=300
+                    [git_path, "diff", "--cached", "--quiet"], cwd=BASE_DIR, timeout=180
                 ).returncode != 0
                 if ada_perubahan:
                     waktu = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    run_git(["commit", "-q", "-m", f"Update dashboard & data on {waktu}"], 300)
+                    run_git(["commit", "-q", "-m", f"Update dashboard & data (GDrive images) on {waktu}"], 180)
 
-                run_git(["push", "--progress"], 1800)
+                run_git(["push", "--progress"], 600)
                 print("[SUKSES] Perubahan berhasil di-push ke GitHub!")
             except subprocess.CalledProcessError as git_err:
                 print(f"[WARNING] Gagal auto-push ke GitHub: {git_err}")

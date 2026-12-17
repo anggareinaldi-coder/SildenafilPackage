@@ -6,3 +6,5 @@ log_proses_survey.xlsx
 build/
 dist/
 __pycache__/
+
+image/
