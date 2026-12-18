@@ -1627,7 +1627,14 @@ if semua_data_gabungan:
                 if os.path.exists(gitignore_path):
                     with open(gitignore_path, "r", encoding="utf-8") as gf:
                         ignore_content = gf.read()
-                extra_ignores = ["source/", "image/", "log_proses_survey.xlsx"]
+                        extra_ignores = [
+                                            "source/",
+                                            "image/",
+                                            "log_proses_survey.xlsx",
+                                            "credentials.json",
+                                            "token.json",
+                                            "_gdrive_tree_cache.json",
+                                        ]
                 lines_to_add = [item for item in extra_ignores if item not in ignore_content]
                 if lines_to_add:
                     with open(gitignore_path, "a", encoding="utf-8") as gf:
